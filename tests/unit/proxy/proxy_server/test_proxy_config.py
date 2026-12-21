@@ -3677,7 +3677,6 @@ def test_ProxyConfig__load_alerting_settings_invalid_alerting_raises(monkeypatch
     from litellm.proxy import proxy_server
     from litellm.proxy.utils import ProxyLogging
 
-    # update_values mutates the worker's logger before rejecting the invalid setting.
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
     pc = ProxyConfig()
     with pytest.raises(RuntimeError):
