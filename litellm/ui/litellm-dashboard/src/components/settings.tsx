@@ -49,7 +49,7 @@ import type {
   SlackFormValues,
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import { AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
-import { alerts_to_UI_NAME } from "./Settings/LoggingAndAlerts/slackAlertLabels";
+import { type AlertConfig, alerts_to_UI_NAME, slackAlertKeys } from "./Settings/LoggingAndAlerts/slackAlertLabels";
 import { parseErrorMessage } from "./shared/errorUtils";
 
 const DEFAULT_DYNAMIC_PARAM_TYPE = "text";
@@ -334,7 +334,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const { t } = useTranslation();
   const [callbacks, setCallbacks] = useState<AlertingObject[]>([]);
   const [isLoadingCallbacks, setIsLoadingCallbacks] = useState(true);
-  const [alerts, setAlerts] = useState<any[]>([]);
+  const [alerts, setAlerts] = useState<AlertConfig[]>([]);
   const [selectedCallback, setSelectedCallback] = useState<string | null>(null);
   const [catchAllWebhookURL, setCatchAllWebhookURL] = useState<string>("");
   const [alertToWebhooks, setAlertToWebhooks] = useState<Record<string, string | string[]>>({});
@@ -422,11 +422,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         : [...activeAlerts, alertName],
     );
   };
-  const slack = alerts.find((alert) => alert.name === "slack");
-  const slackAlertTypes = (Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[]).filter((key) => {
-    const configured = slack?.active_alerts?.includes(key) || key in (slack?.alerts_to_webhook ?? {});
-    return !key.startsWith("agent_change_") || slack?.enable_change_requests || configured;
-  });
+  const slackAlertTypes = slackAlertKeys(alerts);
 
   useEffect(() => {
     const fetchCallbacks = async () => {

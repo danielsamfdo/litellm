@@ -20,3 +20,19 @@ export const alerts_to_UI_NAME = {
   agent_change_proposed: "loggingAndAlerts.alertTypes.labels.agentChangeProposed",
   agent_change_decided: "loggingAndAlerts.alertTypes.labels.agentChangeDecided",
 } satisfies Partial<Record<AlertType, ParseKeys>>;
+
+export type AlertConfig = {
+  name: string;
+  variables?: Record<string, string | null>;
+  active_alerts?: readonly AlertType[];
+  alerts_to_webhook?: Readonly<Record<string, string | string[]>>;
+  enable_change_requests?: boolean;
+};
+
+export function slackAlertKeys(alerts: readonly AlertConfig[]) {
+  const slack = alerts.find((alert) => alert.name === "slack");
+  return (Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[]).filter((key) => {
+    const configured = slack?.active_alerts?.includes(key) || key in (slack?.alerts_to_webhook ?? {});
+    return !key.startsWith("agent_change_") || slack?.enable_change_requests || configured;
+  });
+}
