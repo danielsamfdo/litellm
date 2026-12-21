@@ -2699,6 +2699,11 @@ class MCPRequestHandler:
         scoped_server: MCPServer | None = None,
         native_tool_name: str | None = None,
         allowed_mcp_servers: Sequence[MCPServer] | None = None,
+        prefer_exact_upstream_name: bool = False,
+        mcp_auth_header: str | None = None,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
+        raw_headers: Mapping[str, str] | None = None,
+        oauth2_headers: Mapping[str, str] | None = None,
     ) -> UserAPIKeyAuth:
         """The auth object a tool call's SPEND should be recorded against.
 
@@ -2710,11 +2715,16 @@ class MCPRequestHandler:
         if not is_mcp_admitted_user_subject(auth) and not personal_key_inherits_team_grants(auth):
             return auth
         try:
-            from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+            from litellm.proxy.mcp_server.catalog import server_answers_to
+            from litellm.proxy.mcp_server.mcp_server_manager import (
+                global_mcp_server_manager,
+                listed_tools_caller_for,
+            )
             from litellm.proxy.mcp_server.operations import (
                 _get_allowed_mcp_servers,
                 _resolve_display_name_to_original,
                 resolve_scoped_mcp_server,
+                should_prefer_exact_upstream_tool,
             )
 
             servers_for_name_resolution: Final = (
@@ -2731,15 +2741,38 @@ class MCPRequestHandler:
             )
             if server is None:
                 return auth
-            source: Final = await (
-                MCPRequestHandler.attributing_source_for_server(auth, server.server_id)
+            source: Final = (
+                await MCPRequestHandler.attributing_source_for_server(auth, server.server_id)
                 if is_mcp_admitted_user_subject(auth)
-                else MCPRequestHandler.personal_key_attributing_source(
+                else await MCPRequestHandler.personal_key_attributing_source(
                     auth,
                     server.server_id,
-                    native_tool_name
-                    if native_tool_name is not None
-                    else strip_known_server_prefix(resolved_tool_name, server),
+                    (
+                        native_tool_name
+                        if native_tool_name is not None
+                        else resolved_tool_name
+                        if prefer_exact_upstream_name
+                        and resolved_tool_name == tool_name
+                        and mcp_servers is not None
+                        and len(mcp_servers) == 1
+                        and server_answers_to(server, mcp_servers[0])
+                        and should_prefer_exact_upstream_tool(
+                            server,
+                            resolved_tool_name,
+                            caller=listed_tools_caller_for(
+                                server,
+                                auth,
+                                mcp_auth_header,
+                                {k: dict(v) for k, v in mcp_server_auth_headers.items()}
+                                if mcp_server_auth_headers is not None
+                                else None,
+                                raw_headers,
+                                oauth2_headers,
+                            ),
+                            user_api_key_auth=auth,
+                        )
+                        else strip_known_server_prefix(resolved_tool_name, server)
+                    ),
                 )
             )
             if source is None or not source.team_id:

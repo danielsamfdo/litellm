@@ -12897,3 +12897,1099 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested_name", "expected_upstream_name"),
+    [
+        pytest.param("summarize", "summarize", id="bare-prompt-name"),
+        pytest.param("code-review", "code-review", id="bare-prompt-name-with-separator"),
+        pytest.param("docs-summarize", "summarize", id="legacy-prefixed-prompt-name"),
+    ],
+)
+async def test_mcp_get_prompt_single_scoped_server_accepts_bare_and_prefixed_names(
+    requested_name: str,
+    expected_upstream_name: str,
+) -> None:
+    from mcp.types import GetPromptResult, PromptMessage, TextContent
+
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    upstream_result: Final = GetPromptResult(
+        messages=[PromptMessage(role="user", content=TextContent(type="text", text="ok"))]
+    )
+    get_prompt_mock: Final = AsyncMock(return_value=upstream_result)
+
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(operations, "_enforce_mcp_server_rate_limit", AsyncMock()),
+        patch.object(operations.global_mcp_server_manager, "get_prompt_from_server", get_prompt_mock),
+    ):
+        result: Final = await operations.mcp_get_prompt(
+            name=requested_name,
+            arguments={},
+            user_api_key_auth=caller,
+            mcp_servers=["docs"],
+        )
+
+    assert result == upstream_result
+    get_prompt_mock.assert_awaited_once()
+    assert get_prompt_mock.await_args is not None
+    assert get_prompt_mock.await_args.kwargs["prompt_name"] == expected_upstream_name
+
+
+@pytest.mark.asyncio
+async def test_mcp_get_prompt_aggregate_scope_rejects_unprefixed_prompt() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+
+    with patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])):
+        with pytest.raises(HTTPException) as exc_info:
+            await operations.mcp_get_prompt(
+                name="summarize",
+                arguments={},
+                user_api_key_auth=caller,
+                mcp_servers=None,
+            )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_execute_mcp_tool_resolves_bare_openapi_tool_in_local_registry() -> None:
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.tool_registry import MCPTool as RegisteredMCPTool
+
+    server: Final = MCPServer(
+        server_id="srv-petstore",
+        name="petstore",
+        alias="petstore",
+        transport=MCPTransport.http,
+        url="https://petstore.example.com",
+        spec_path="/tmp/petstore.yaml",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    registered_tool: Final = RegisteredMCPTool(
+        name="petstore-getpetbyid",
+        description="Get pet",
+        input_schema={},
+        handler=lambda **kwargs: kwargs,
+        server_id="srv-petstore",
+    )
+    dispatch_mock: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="pet-1")]))
+
+    with (
+        patch.object(
+            operations.global_mcp_tool_registry,
+            "get_tool",
+            side_effect=lambda key: registered_tool if key == "petstore-getpetbyid" else None,
+        ),
+        patch.object(operations, "_list_tools_before_first_call", AsyncMock(return_value=None)),
+        patch.object(operations.global_mcp_server_manager, "pre_call_tool_check", AsyncMock(return_value=None)),
+        patch.object(operations, "_dispatch_local_mcp_tool", dispatch_mock),
+    ):
+        result: Final = await operations.execute_mcp_tool(
+            name="getpetbyid",
+            arguments={"petId": 1},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id="srv-petstore",
+            prefer_exact_upstream_name=True,
+        )
+
+    assert isinstance(result, CallToolResult)
+    dispatch_mock.assert_awaited_once()
+    assert dispatch_mock.await_args is not None
+    assert dispatch_mock.await_args.kwargs["tool_name"] == "petstore-getpetbyid"
+
+
+@pytest.mark.asyncio
+async def test_handle_mcp_tool_call_routes_bare_tool_name_on_single_scoped_server() -> None:
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy.mcp_server import operations, tool_search
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    execute_mock: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="ok")]))
+
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(operations, "execute_mcp_tool", execute_mock),
+    ):
+        result: Final = await tool_search.handle_mcp_tool_call(
+            tool_name="search_docs",
+            arguments={"q": "mcp"},
+            user_api_key_dict=caller,
+            mcp_servers=["docs"],
+        )
+
+    assert isinstance(result, CallToolResult)
+    execute_mock.assert_awaited_once()
+    assert execute_mock.await_args is not None
+    assert execute_mock.await_args.kwargs["requested_server_id"] == "srv-docs"
+
+
+def test_get_scoped_server_endpoint_reads_snapshot_and_active_context() -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.auth.litellm_auth_handler import MCPAuthenticatedUser
+
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    gateway.set_auth_context(caller, mcp_servers=["docs"], scoped_server_endpoint=True)
+    assert gateway._get_scoped_server_endpoint() is True
+
+    snapshot: Final = MCPAuthenticatedUser(caller, mcp_servers=["docs"], scoped_server_endpoint=False)
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/mcp", "headers": [], gateway._MCP_REQUEST_AUTH_SNAPSHOT: snapshot}
+    )
+    assert gateway._get_scoped_server_endpoint(request.scope) is False
+
+    gateway.set_auth_context(caller, mcp_servers=None, scoped_server_endpoint=False)
+    assert gateway._get_scoped_server_endpoint() is False
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_does_not_intercept_virtual_named_upstream_tools_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+        mcp_access_groups=["group-docs"],
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server]))
+
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", False)
+    default_scoped_result: Final = await operations._dispatch_virtual_mcp_tool(
+        name="agent_search",
+        arguments={"query": "hello"},
+        user_api_key_auth=caller,
+        client_ip=None,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=True,
+    )
+    assert default_scoped_result is not None
+    assert default_scoped_result.is_error is True
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+    scoped_result: Final = await operations._dispatch_virtual_mcp_tool(
+        name="agent_search",
+        arguments={"query": "hello"},
+        user_api_key_auth=caller,
+        client_ip=None,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=True,
+    )
+    assert scoped_result is None
+
+    access_group_result: Final = await operations._dispatch_virtual_mcp_tool(
+        name="agent_search",
+        arguments={"query": "hello"},
+        user_api_key_auth=caller,
+        client_ip=None,
+        mcp_servers=["group-docs"],
+        scoped_server_endpoint=True,
+    )
+    assert access_group_result is not None
+    assert access_group_result.is_error is True
+
+    aggregate_result: Final = await operations._dispatch_virtual_mcp_tool(
+        name="agent_search",
+        arguments={"query": "hello"},
+        user_api_key_auth=caller,
+        client_ip=None,
+        mcp_servers=None,
+        scoped_server_endpoint=False,
+    )
+    assert aggregate_result is not None
+    assert aggregate_result.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_execute_mcp_tool_prefers_exact_prefix_like_upstream_tool_before_legacy_stripping() -> None:
+    from datetime import datetime
+
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    manager.tool_name_to_mcp_server_name_mapping["docs-search"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-docs-search"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["echo"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-echo"] = "docs"
+
+    captured_names: Final[list[str]] = []
+
+    async def fake_call_tool(
+        *,
+        name: str,
+        **kwargs: object,
+    ) -> CallToolResult:
+        captured_names.append(name)
+        return CallToolResult(content=[TextContent(type="text", text=name)])
+
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(manager, "call_tool", fake_call_tool),
+    ):
+        await operations.execute_mcp_tool(
+            name="docs-search",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id,
+            prefer_exact_upstream_name=True,
+        )
+        await operations.execute_mcp_tool(
+            name="docs-search",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id,
+            prefer_exact_upstream_name=False,
+        )
+        await operations.execute_mcp_tool(
+            name="docs-echo",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id,
+            prefer_exact_upstream_name=True,
+        )
+
+    assert captured_names == ["docs-search", "search", "echo"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_get_prompt_prefers_exact_prefix_like_upstream_name_then_falls_back_to_legacy_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import MCPError
+    from mcp.types import INVALID_PARAMS, GetPromptResult, Prompt
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    attempted_names: Final[list[str]] = []
+
+    async def fake_get_prompt(
+        *,
+        prompt_name: str,
+        arguments: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> GetPromptResult:
+        attempted_names.append(prompt_name)
+        if prompt_name == "docs-summarize":
+            raise MCPError(code=INVALID_PARAMS, message="Unknown prompt")
+        if prompt_name == "docs-search" and arguments == {"bad": "arg"}:
+            raise MCPError(code=INVALID_PARAMS, message="Invalid argument for docs-search")
+        return GetPromptResult(description=prompt_name, messages=[])
+
+    fake_list_prompts: Final = AsyncMock(return_value=[Prompt(name="docs-search"), Prompt(name="summarize")])
+
+    with (
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(operations, "_enforce_mcp_server_rate_limit", AsyncMock()),
+        patch.object(operations.global_mcp_server_manager, "get_prompt_from_server", fake_get_prompt),
+        patch.object(operations.global_mcp_server_manager, "get_prompts_from_server", fake_list_prompts),
+    ):
+        exact_result: Final = await operations.mcp_get_prompt(
+            name="docs-search",
+            user_api_key_auth=caller,
+            mcp_servers=["docs"],
+            scoped_server_endpoint=True,
+        )
+        legacy_result: Final = await operations.mcp_get_prompt(
+            name="docs-summarize",
+            user_api_key_auth=caller,
+            mcp_servers=["docs"],
+            scoped_server_endpoint=True,
+        )
+        with pytest.raises(MCPError, match="Invalid argument for docs-search"):
+            await operations.mcp_get_prompt(
+                name="docs-search",
+                arguments={"bad": "arg"},
+                user_api_key_auth=caller,
+                mcp_servers=["docs"],
+                scoped_server_endpoint=True,
+            )
+
+    assert isinstance(exact_result, GetPromptResult)
+    assert exact_result.description == "docs-search"
+    assert isinstance(legacy_result, GetPromptResult)
+    assert legacy_result.description == "summarize"
+    assert attempted_names == ["docs-search", "docs-summarize", "summarize", "docs-search"]
+
+
+@pytest.mark.asyncio
+async def test_openapi_local_tool_dispatch_matches_authorized_original_tool_name() -> None:
+    from datetime import datetime
+
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.mcp_server.tool_registry import MCPToolRegistry
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        spec_path="/tmp/docs-openapi.yaml",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    manager.tool_name_to_mcp_server_name_mapping["docs-read"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-docs-read"] = "docs"
+
+    dispatched: Final[list[str]] = []
+    registry: Final = MCPToolRegistry()
+    registry.register_tool(
+        name="docs-read",
+        description="read op",
+        input_schema={"type": "object", "properties": {}},
+        handler=lambda **_kwargs: dispatched.append("read") or "read-result",
+    )
+    registry.register_tool(
+        name="docs-docs-read",
+        description="docs-read op",
+        input_schema={"type": "object", "properties": {}},
+        handler=lambda **_kwargs: dispatched.append("docs-read") or "docs-read-result",
+    )
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        user_id="alice",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm-docs",
+            mcp_tool_permissions={"srv-docs": ["docs-read"]},
+        ),
+    )
+
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(operations, "global_mcp_tool_registry", registry),
+    ):
+        result: Final = await operations.execute_mcp_tool(
+            name="docs-read",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id,
+            prefer_exact_upstream_name=True,
+        )
+        assert dispatched == ["docs-read"]
+        assert result.content
+
+        with pytest.raises(HTTPException) as exc_info:
+            await operations.execute_mcp_tool(
+                name="docs-read",
+                arguments={},
+                allowed_mcp_servers=[server],
+                start_time=datetime.now(),
+                user_api_key_auth=caller,
+                requested_server_id=server.server_id,
+                prefer_exact_upstream_name=False,
+            )
+        assert exc_info.value.status_code == 403
+        assert dispatched == ["docs-read"]
+
+
+@pytest.mark.asyncio
+async def test_handle_mcp_tool_call_routes_exact_upstream_name_only_for_opted_in_scoped_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations, tool_search
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    manager.tool_name_to_mcp_server_name_mapping["docs-search"] = server.server_id
+    manager.tool_name_to_mcp_server_name_mapping["docs-docs-search"] = server.server_id
+    dispatched_upstream_tools: Final[list[str]] = []
+
+    async def fake_call_tool(*_args: object, name: str, **_kwargs: object) -> CallToolResult:
+        dispatched_upstream_tools.append(name)
+        return CallToolResult(content=[TextContent(type="text", text=f"ran:{name}")])
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(manager, "call_tool", fake_call_tool),
+    ):
+        await tool_search.handle_mcp_tool_call(
+            tool_name="docs-search",
+            arguments={},
+            user_api_key_dict=caller,
+            mcp_servers=["docs"],
+            scoped_server_endpoint=True,
+            mcp_proxy_mode=False,
+        )
+        await tool_search.handle_mcp_tool_call(
+            tool_name="docs-search",
+            arguments={},
+            user_api_key_dict=caller,
+            mcp_servers=["docs"],
+            scoped_server_endpoint=False,
+            mcp_proxy_mode=False,
+        )
+        await tool_search.handle_mcp_tool_call(
+            tool_name="docs-search",
+            arguments={},
+            user_api_key_dict=caller,
+            mcp_servers=["docs"],
+            scoped_server_endpoint=True,
+            mcp_proxy_mode=True,
+        )
+
+    assert dispatched_upstream_tools == ["docs-search", "search", "search"]
+
+
+@pytest.mark.asyncio
+async def test_display_name_override_does_not_trigger_exact_prefix_like_upstream_tool() -> None:
+    from datetime import datetime
+
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        tool_name_to_display_name={"search": "Friendly"},
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    manager.tool_name_to_mcp_server_name_mapping["docs-search"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-docs-search"] = "docs"
+
+    captured_names: Final[list[str]] = []
+
+    async def fake_call_tool(*, name: str, **kwargs: object) -> CallToolResult:
+        captured_names.append(name)
+        return CallToolResult(content=[TextContent(type="text", text=name)])
+
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(manager, "call_tool", fake_call_tool),
+    ):
+        await operations.execute_mcp_tool(
+            name="Friendly",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime.now(),
+            user_api_key_auth=caller,
+            requested_server_id=server.server_id,
+            prefer_exact_upstream_name=True,
+        )
+
+    assert captured_names == ["search"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_get_prompt_on_access_group_endpoint_does_not_prefer_exact_prompt_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import GetPromptResult
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        mcp_access_groups=["eng-tools"],
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    attempted_names: Final[list[str]] = []
+
+    async def fake_get_prompt(*, prompt_name: str, **_kwargs: object) -> GetPromptResult:
+        attempted_names.append(prompt_name)
+        return GetPromptResult(description=prompt_name, messages=[])
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
+        patch.object(manager, "get_prompt_from_server", fake_get_prompt),
+    ):
+        result: Final = await operations.mcp_get_prompt(
+            name="docs-summarize",
+            arguments=None,
+            user_api_key_auth=caller,
+            mcp_servers=["eng-tools"],
+            scoped_server_endpoint=True,
+        )
+
+    assert isinstance(result, GetPromptResult)
+    assert result.description == "summarize"
+    assert attempted_names == ["summarize"]
+
+
+@pytest.mark.asyncio
+async def test_execute_mcp_tool_recomputes_guardrail_auth_for_exact_native_tool_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from mcp.types import CallToolResult, TextContent
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LiteLLM_UserTable
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    manager.tool_name_to_mcp_server_name_mapping["docs-read"] = "docs"
+    manager.tool_name_to_mcp_server_name_mapping["docs-docs-read"] = "docs"
+
+    team_grants: Final[dict[str, list[str]]] = {
+        "team-a": ["read"],
+        "team-b": ["docs-read"],
+    }
+
+    async def fake_get_team_object(team_id: str, **_: object) -> LiteLLM_TeamTable:
+        return LiteLLM_TeamTable(
+            team_id=team_id,
+            team_alias=team_id,
+            members_with_roles=[],
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id=f"perm-{team_id}",
+                mcp_servers=[server.server_id],
+                mcp_tool_permissions={server.server_id: team_grants[team_id]},
+            ),
+        )
+
+    stale_team_guardrail_auth: Final = UserAPIKeyAuth(api_key=None, user_id="alice", team_id="team-a")
+    logging_obj: Final = SimpleNamespace(
+        model="MCP: docs-read",
+        model_call_details={
+            "metadata": {"user_api_key_team_id": "team-a"},
+            "litellm_params": {"metadata": {"user_api_key_team_id": "team-a"}},
+        },
+    )
+
+    async def fake_call_tool(*, name: str, **_kwargs: object) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=name)])
+
+    post_hook_team_ids: Final[list[str | None]] = []
+
+    async def fake_post_mcp_call_hook(
+        *,
+        response: object,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        **_kwargs: object,
+    ) -> object:
+        post_hook_team_ids.append(user_api_key_dict.team_id if user_api_key_dict is not None else None)
+        return response
+
+    from litellm.proxy.utils import ProxyLogging
+
+    real_proxy_logging: Final = ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache)
+    monkeypatch.setattr(real_proxy_logging, "post_mcp_call_hook", fake_post_mcp_call_hook)
+
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: False)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", real_proxy_logging)
+    monkeypatch.setattr(auth_checks, "get_team_object", fake_get_team_object)
+    monkeypatch.setattr(auth_checks, "get_org_object", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth_checks, "get_team_membership", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth_checks, "_check_team_member_budget", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        auth_checks,
+        "get_user_object",
+        AsyncMock(return_value=LiteLLM_UserTable(user_id="alice", teams=["team-a", "team-b"])),
+    )
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(manager, "call_tool", fake_call_tool),
+    ):
+        await operations.execute_mcp_tool(
+            name="docs-read",
+            arguments={},
+            allowed_mcp_servers=[server],
+            start_time=datetime(2026, 1, 1, 0, 0, 0),
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="alice"),
+            requested_server_id=server.server_id,
+            guardrail_auth=stale_team_guardrail_auth,
+            prefer_exact_upstream_name=True,
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert post_hook_team_ids == ["team-b"]
+    assert logging_obj.model_call_details["metadata"]["user_api_key_team_id"] == "team-b"
+    assert logging_obj.model_call_details["litellm_params"]["metadata"]["user_api_key_team_id"] == "team-b"
+
+
+@pytest.mark.asyncio
+async def test_execute_mcp_tool_exact_native_remote_tool_does_not_invoke_ownerless_local_handler() -> None:
+    from datetime import datetime
+
+    from mcp.types import CallToolResult, TextContent
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from litellm.proxy.mcp_server.tool_registry import MCPToolRegistry
+
+    docs_server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[docs_server.server_id] = docs_server
+    manager.tool_name_to_mcp_server_name_mapping["docs-admin-read"] = "docs"
+
+    local_registry: Final = MCPToolRegistry()
+    local_handler_calls: Final[list[dict[str, object]]] = []
+
+    def ownerless_admin_handler(**kwargs: object) -> str:
+        local_handler_calls.append(dict(kwargs))
+        return "local-admin-ran"
+
+    local_registry.register_tool(
+        name="admin-read",
+        description="Ownerless legacy handler",
+        input_schema={"type": "object", "properties": {}},
+        handler=ownerless_admin_handler,
+        server_id=None,
+    )
+
+    remote_calls: Final[list[str]] = []
+
+    async def fake_call_tool(*, name: str, **_kwargs: object) -> CallToolResult:
+        remote_calls.append(name)
+        return CallToolResult(content=[TextContent(type="text", text=f"remote:{name}")])
+
+    with (
+        patch.object(operations, "global_mcp_server_manager", manager),
+        patch.object(operations, "global_mcp_tool_registry", local_registry),
+        patch.object(manager, "call_tool", fake_call_tool),
+    ):
+        result: Final = await operations.execute_mcp_tool(
+            name="admin-read",
+            arguments={},
+            allowed_mcp_servers=[docs_server],
+            start_time=datetime(2026, 1, 1, 0, 0, 0),
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="alice"),
+            requested_server_id=docs_server.server_id,
+            prefer_exact_upstream_name=True,
+        )
+
+    assert local_handler_calls == []
+    assert remote_calls == ["admin-read"]
+    assert isinstance(result, CallToolResult)
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "remote:admin-read"
+
+
+def test_is_single_server_scoped_endpoint_rejects_csv_original_path() -> None:
+    from litellm.proxy.mcp_server import server as mcp_server_module
+
+    assert mcp_server_module._is_single_server_scoped_endpoint({"_original_path": "/docs/mcp"}, "/mcp/docs") is True
+    assert mcp_server_module._is_single_server_scoped_endpoint({}, "/mcp/docs") is True
+    assert (
+        mcp_server_module._is_single_server_scoped_endpoint({"_original_path": "/docs,unknown/mcp"}, "/mcp/docs")
+        is False
+    )
+    assert mcp_server_module._is_single_server_scoped_endpoint({}, "/mcp/docs,") is False
+
+
+def test_server_has_exact_upstream_tool_uses_recorded_listing_to_avoid_bare_mapping_false_positive() -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    tools: Final = [
+        Tool(name="read", inputSchema={}),
+        Tool(name="docs-docs-read", inputSchema={}),
+    ]
+    manager._register_tool_spellings(tools, server, register_bare_names=True)
+    manager.record_listed_tools(server, tools, caller=None, record_listing=True)
+
+    with patch.object(operations, "global_mcp_server_manager", manager):
+        assert operations.server_has_exact_upstream_tool(server, "docs-read") is False
+        assert operations.server_has_exact_upstream_tool(server, "docs-docs-read") is True
+        assert operations.server_has_exact_upstream_tool(server, "read") is True
+
+
+def test_resolve_prompt_target_prefers_primary_prefix_when_server_id_extends_alias() -> None:
+    from litellm.proxy.mcp_server import operations
+
+    server: Final = MCPServer(
+        server_id="docs-v2",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+
+    prompt_name, resolved_server = operations._resolve_prompt_target("docs-v2-summarize", ["docs"], [server])
+    assert prompt_name == "v2-summarize"
+    assert resolved_server is server
+
+
+def test_should_prefer_exact_upstream_tool_respects_display_name_collision_fallback() -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        tool_name_to_display_name={"search": "read"},
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    tools: Final = [
+        Tool(name="search", inputSchema={}),
+        Tool(name="read", inputSchema={}),
+        Tool(name="docs-read", inputSchema={}),
+        Tool(name="docs-other", inputSchema={}),
+    ]
+    manager.record_listed_tools(server, tools, caller=None, record_listing=True)
+
+    with patch.object(operations, "global_mcp_server_manager", manager):
+        assert operations.should_prefer_exact_upstream_tool(server, "docs-read") is False
+        assert operations.should_prefer_exact_upstream_tool(server, "docs-docs-read") is False
+        assert operations.should_prefer_exact_upstream_tool(server, "docs-other") is True
+
+
+def test_server_has_exact_upstream_tool_isolates_recorded_listings_by_caller() -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    caller_a: Final = ListedToolsCaller(user_api_key_auth=UserAPIKeyAuth(api_key="key-a", user_id="alice"))
+    caller_b: Final = ListedToolsCaller(user_api_key_auth=UserAPIKeyAuth(api_key="key-b", user_id="bob"))
+
+    manager.record_listed_tools(
+        server,
+        [Tool(name="read", inputSchema={}), Tool(name="docs-read", inputSchema={})],
+        caller=caller_a,
+        record_listing=True,
+    )
+    manager.record_listed_tools(
+        server,
+        [Tool(name="read", inputSchema={})],
+        caller=caller_b,
+        record_listing=True,
+    )
+
+    with patch.object(operations, "global_mcp_server_manager", manager):
+        assert operations.server_has_exact_upstream_tool(server, "docs-read", caller=caller_a) is True
+        assert operations.server_has_exact_upstream_tool(server, "docs-read", caller=caller_b) is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_get_prompt_reraises_when_exact_prompt_listing_check_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INVALID_PARAMS
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    called_prompts: Final[list[str]] = []
+
+    class _FakePromptClient:
+        async def discovery_auth_fingerprint(self) -> str:
+            return "fp"
+
+        async def get_prompt(self, params: object, *, allow_input_required: bool = False) -> object:
+            called_prompts.append(str(getattr(params, "name", "")))
+            raise MCPError(code=INVALID_PARAMS, message="missing required prompt arg")
+
+        async def list_prompts_result(self, *, raise_on_error: bool = False) -> object:
+            raise RuntimeError("upstream list_prompts failed")
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakePromptClient()))
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server]))
+
+    with pytest.raises(MCPError) as exc_info:
+        await operations.mcp_get_prompt(
+            name="docs-summarize",
+            arguments={},
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="alice"),
+            mcp_servers=["docs"],
+            scoped_server_endpoint=True,
+        )
+
+    assert exc_info.value.error.code == INVALID_PARAMS
+    assert called_prompts == ["docs-summarize"]
+
+
+@pytest.mark.asyncio
+async def test_access_group_continuation_preserves_prefixed_prompt_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import (
+        GetPromptRequest,
+        GetPromptRequestParams,
+        GetPromptResult,
+        InputRequiredResult,
+        PromptMessage,
+        TextContent,
+    )
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.contracts import OperationContext, WireCompat
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-key")
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+        mcp_access_groups=["group-docs"],
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    called_prompts: Final[list[str]] = []
+
+    class _FakeContinuationPromptClient:
+        async def discovery_auth_fingerprint(self) -> str:
+            return "fp"
+
+        async def get_prompt(self, params: object, *, allow_input_required: bool = False) -> object:
+            prompt_name: Final = str(getattr(params, "name", ""))
+            called_prompts.append(prompt_name)
+            if getattr(params, "request_state", None) is None:
+                return InputRequiredResult(
+                    request_state="upstream-state-1",
+                    input_requests={},
+                )
+            return GetPromptResult(
+                messages=[
+                    PromptMessage(
+                        role="user",
+                        content=TextContent(type="text", text=f"continued:{prompt_name}"),
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeContinuationPromptClient()))
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server]))
+
+    gateway_ops: Final = operations.GatewayOperations()
+    context: Final = OperationContext(
+        UserAPIKeyAuth(api_key="test-key", user_id="alice"),
+        mcp_servers=("group-docs",),
+        scoped_server_endpoint=True,
+        wire_compat=WireCompat.MODERN,
+    )
+    first_result: Final = await gateway_ops.execute(
+        GetPromptRequest(params=GetPromptRequestParams(name="docs-search", arguments={})),
+        context,
+    )
+    assert isinstance(first_result, InputRequiredResult)
+    second_result: Final = await gateway_ops.execute(
+        GetPromptRequest(
+            params=GetPromptRequestParams(
+                name="docs-search",
+                arguments={},
+                request_state=first_result.request_state,
+            )
+        ),
+        context,
+    )
+    assert isinstance(second_result, GetPromptResult)
+    assert called_prompts == ["search", "search"]
+
+
+def test_zero_cost_admission_does_not_bypass_budget_for_paid_exact_native_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import MCP_ADMISSION_SCOPE_KEY, is_zero_cost_mcp_tool_call
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+        mcp_info={
+            "mcp_server_cost_info": {
+                "default_cost_per_query": 0.0,
+                "tool_name_to_cost_per_query": {
+                    "read": 0.0,
+                    "docs-read": 1.5,
+                },
+            }
+        },
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+
+    request_body: Final[dict[str, object]] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "docs-read", "arguments": {}},
+        MCP_ADMISSION_SCOPE_KEY: ("docs",),
+    }
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", False)
+    assert is_zero_cost_mcp_tool_call("/mcp/docs", request_body) is True
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+    assert is_zero_cost_mcp_tool_call("/mcp/docs", request_body) is False
+    assert is_zero_cost_mcp_tool_call("/mcp", request_body) is True

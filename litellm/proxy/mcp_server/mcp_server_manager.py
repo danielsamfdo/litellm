@@ -5600,6 +5600,7 @@ class MCPServerManager:
         extra_headers: Mapping[str, str] | None = None,
         raw_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        add_prefix: bool = True,
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
@@ -5643,13 +5644,19 @@ class MCPServerManager:
             raise
         match page:
             case ListPromptsResult():
-                return page.model_copy(update={"prompts": self._create_prefixed_prompts(page.prompts, server)})
+                return page.model_copy(
+                    update={"prompts": self._create_prefixed_prompts(page.prompts, server, add_prefix=add_prefix)}
+                )
             case ListResourcesResult():
-                return page.model_copy(update={"resources": self._create_prefixed_resources(page.resources, server)})
+                return page.model_copy(
+                    update={"resources": self._create_prefixed_resources(page.resources, server, add_prefix=add_prefix)}
+                )
             case ListResourceTemplatesResult():
                 return page.model_copy(
                     update={
-                        "resource_templates": self._create_prefixed_resource_templates(page.resource_templates, server)
+                        "resource_templates": self._create_prefixed_resource_templates(
+                            page.resource_templates, server, add_prefix=add_prefix
+                        )
                     }
                 )
             case _:
@@ -5664,6 +5671,7 @@ class MCPServerManager:
         add_prefix: bool = True,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        raise_on_error: bool = False,
     ) -> list[Prompt]:
         if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "prompt"):
             return []
@@ -5709,6 +5717,8 @@ class MCPServerManager:
         except Exception as error:
             verbose_logger.warning("Failed to get prompts from server %s: %s", server.name, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
+            if raise_on_error:
+                raise
             return []
 
     async def get_resources_from_server(
@@ -6732,6 +6742,21 @@ class MCPServerManager:
         if not listed:
             return None
         return listed.get(name)
+
+    def has_recorded_upstream_tool(
+        self,
+        server: MCPServer,
+        tool_name: str,
+        caller: ListedToolsCaller | None = None,
+    ) -> bool | None:
+        listed_by_caller: Final = self._listed_tools_by_server_id.get(server.server_id)
+        if not listed_by_caller:
+            return None
+        identity: Final = self._listed_tools_identity(server, caller)
+        listed: Final = listed_by_caller.get(identity)
+        if listed is None:
+            return None
+        return tool_name in listed
 
     def _create_prefixed_prompts(
         self, prompts: Sequence[Prompt], server: MCPServer, add_prefix: bool = True

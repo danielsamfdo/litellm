@@ -73,6 +73,7 @@ class OperationContext:
     wire_compat: WireCompat = WireCompat.LEGACY
     protocol_version: str | None = None
     incoming_bearer_token: SecretStr | None | EllipsisType = field(default=..., repr=False)
+    scoped_server_endpoint: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_caller", copy_caller(self._caller))
@@ -149,3 +150,4 @@ class AuthorizedToolCall:
     input_responses: InputResponses | None = None
     request_state: str | None = None
     flatten_url_elicitation: bool = False
+    prefer_exact_upstream_name: bool = False

@@ -1121,7 +1121,19 @@ def _mcp_tool_call_name(route: str, request_body: Mapping[str, object]) -> str |
     return string_field(request_body.get("params"), "name")
 
 
-def _server_free_price_for(tool_name: str, server: "MCPServer") -> bool:
+def _is_single_server_path_scope(route: str, scope_names: tuple[str, ...], server: "MCPServer") -> bool:
+    if route in MCP_TOOL_CALL_ROUTES or route in {"/mcp", "/mcp/proxy"} or route.startswith("/mcp/proxy/"):
+        return False
+    if not route.startswith("/mcp/") or len(scope_names) != 1:
+        return False
+    from litellm.proxy.mcp_server.catalog import (  # noqa: PLC0415  # the MCP package imports the auth stack
+        server_answers_to,
+    )
+
+    return server_answers_to(server, scope_names[0])
+
+
+def _server_free_price_for(tool_name: str, server: "MCPServer", *, allow_exact_native_name: bool = False) -> bool:
     """A server with display names can run a different tool than the one named, so it is never taken as free."""
     from litellm.cost.tools.mcp import (
         mcp_tool_cost_per_query,
@@ -1132,12 +1144,14 @@ def _server_free_price_for(tool_name: str, server: "MCPServer") -> bool:
 
     if server.tool_name_to_display_name:
         return False
-    return (
-        mcp_tool_cost_per_query(
-            cost_info=(server.mcp_info or {}).get("mcp_server_cost_info"),
-            tool_name=strip_known_server_prefix(tool_name, server),
-        )
-        <= 0
+    cost_info: Final = (server.mcp_info or {}).get("mcp_server_cost_info")
+    stripped_name: Final = strip_known_server_prefix(tool_name, server)
+    if mcp_tool_cost_per_query(cost_info=cost_info, tool_name=stripped_name) > 0:
+        return False
+    return not (
+        allow_exact_native_name
+        and stripped_name != tool_name
+        and mcp_tool_cost_per_query(cost_info=cost_info, tool_name=tool_name) > 0
     )
 
 
@@ -1199,8 +1213,9 @@ def is_zero_cost_mcp_tool_call(route: str, request_body: Mapping[str, object]) -
         )
         if server is not None
     )
+    scope_names: Final = _mcp_scope_names(request_body)
     servers_in_scope: Final = tuple(
-        global_mcp_server_manager.get_mcp_server_by_identifier(name) for name in _mcp_scope_names(request_body)
+        global_mcp_server_manager.get_mcp_server_by_identifier(name) for name in scope_names
     )
     servers_that_could_run_it: Final = tuple(
         server for server in (*named_servers, *servers_in_scope) if server is not None
@@ -1209,7 +1224,19 @@ def is_zero_cost_mcp_tool_call(route: str, request_body: Mapping[str, object]) -
         return False
     if any(_is_shown_as_a_display_name(tool_name, server) for server in servers):
         return False
-    return all(_server_free_price_for(tool_name, server) for server in servers_that_could_run_it)
+    from litellm.proxy.mcp_server.catalog import (  # noqa: PLC0415  # the MCP package imports the auth stack
+        is_single_server_prefix_removal_enabled,
+    )
+
+    prefix_removal_enabled: Final = is_single_server_prefix_removal_enabled()
+    return all(
+        _server_free_price_for(
+            tool_name,
+            server,
+            allow_exact_native_name=prefix_removal_enabled and _is_single_server_path_scope(route, scope_names, server),
+        )
+        for server in servers_that_could_run_it
+    )
 
 
 def is_video_retrieval_request(route: str, http_method: str | None) -> bool:

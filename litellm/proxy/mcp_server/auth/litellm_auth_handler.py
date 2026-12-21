@@ -26,6 +26,7 @@ class MCPAuthenticatedUser(AuthenticatedUser):
         mcp_protocol_version: str | None = None,
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
+        scoped_server_endpoint: bool = False,
     ):
         self.user_api_key_auth = user_api_key_auth
         self.mcp_auth_header = mcp_auth_header
@@ -35,3 +36,4 @@ class MCPAuthenticatedUser(AuthenticatedUser):
         self.oauth2_headers = oauth2_headers
         self.raw_headers = raw_headers
         self.client_ip = client_ip
+        self.scoped_server_endpoint = scoped_server_endpoint

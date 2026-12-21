@@ -1854,3 +1854,472 @@ async def test_scheduled_reload_retries_only_background_oauth_discovery(
     reads.reset_mock()
     await manager.catalog.reload(skip_unchanged=True)
     reads.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "scoped_server_endpoint", "mcp_servers", "server_count", "mcp_proxy_mode", "expected_add_prefix"),
+    [
+        pytest.param(False, True, ("zapier",), 1, False, True, id="default-off-keeps-prefix-on-single-server-path"),
+        pytest.param(True, True, ("zapier",), 1, False, False, id="single-server-path-by-alias"),
+        pytest.param(True, True, ("zapier_srv",), 1, False, False, id="single-server-path-by-server-name"),
+        pytest.param(True, True, ("srv-1",), 1, False, False, id="single-server-path-by-server-id"),
+        pytest.param(True, True, ("zapier",), 1, True, True, id="single-server-path-in-mcp-proxy-mode"),
+        pytest.param(True, False, None, 1, False, True, id="aggregate-endpoint-with-one-allowed-server"),
+        pytest.param(True, False, ("zapier",), 1, False, True, id="aggregate-endpoint-with-x-mcp-servers-header"),
+        pytest.param(True, False, ("zapier", "jira"), 2, False, True, id="multi-server-path"),
+        pytest.param(True, True, ("eng_group",), 1, False, True, id="access-group-path-resolving-to-one-server"),
+        pytest.param(True, True, ("eng_group",), 2, False, True, id="access-group-path-resolving-to-two-servers"),
+    ],
+)
+def test_should_add_server_prefix_equivalence_classes(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: bool,
+    scoped_server_endpoint: bool,
+    mcp_servers: tuple[str, ...] | None,
+    server_count: int,
+    mcp_proxy_mode: bool,
+    expected_add_prefix: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", opt_in)
+    server_a: Final = MCPServer(
+        server_id="srv-1",
+        name="zapier_srv",
+        server_name="zapier_srv",
+        alias="zapier",
+        transport=MCPTransport.http,
+        url="https://zapier.example.com/mcp",
+    )
+    server_b: Final = MCPServer(
+        server_id="srv-2",
+        name="jira_srv",
+        server_name="jira_srv",
+        alias="jira",
+        transport=MCPTransport.http,
+        url="https://jira.example.com/mcp",
+    )
+    allowed: Final = [server_a] if server_count == 1 else [server_a, server_b]
+    context: Final = prepare_context(
+        UserAPIKeyAuth(api_key="test-key"),
+        mcp_servers=mcp_servers,
+        mcp_proxy_mode=mcp_proxy_mode,
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+
+    assert catalog.should_add_server_prefix(context, allowed) is expected_add_prefix
+
+
+@pytest.mark.asyncio
+async def test_pagination_cursor_scope_isolates_single_server_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INVALID_PARAMS, Tool
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="tickets",
+        name="tickets",
+        alias="tickets",
+        transport=MCPTransport.http,
+        url="https://tickets.example.com/mcp",
+        allow_all_keys=True,
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakePagedToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, params: PaginatedRequestParams) -> ListToolsResult:
+            if params.cursor == "page-2":
+                return ListToolsResult(tools=[Tool(name="close_ticket", inputSchema={})])
+            return ListToolsResult(tools=[Tool(name="open_ticket", inputSchema={})], nextCursor="page-2")
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakePagedToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    scoped_ctx: Final = prepare_context(caller, mcp_servers=["tickets"], scoped_server_endpoint=True)
+    aggregate_ctx: Final = prepare_context(caller, mcp_servers=["tickets"], scoped_server_endpoint=False)
+
+    first_page: Final = await catalog.aggregate_gateway_tools(scoped_ctx, PaginatedRequestParams(), [server], {})
+    assert [tool.name for tool in first_page.tools] == ["open_ticket"]
+    assert first_page.next_cursor is not None
+
+    with pytest.raises(MCPError) as exc_info:
+        await catalog.aggregate_gateway_tools(
+            aggregate_ctx,
+            PaginatedRequestParams(cursor=first_page.next_cursor),
+            [server],
+            {},
+        )
+    assert exc_info.value.error.code == INVALID_PARAMS
+
+    second_page: Final = await catalog.aggregate_gateway_tools(
+        scoped_ctx,
+        PaginatedRequestParams(cursor=first_page.next_cursor),
+        [server],
+        {},
+    )
+    assert [tool.name for tool in second_page.tools] == ["close_ticket"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opt_in", "scoped_server_endpoint", "expected_prefix"),
+    [
+        pytest.param(False, True, "docs-", id="default-off-single-server-keeps-prefix"),
+        pytest.param(True, True, "", id="opt-in-single-server-omits-prefix"),
+        pytest.param(True, False, "docs-", id="opt-in-header-scoped-keeps-prefix"),
+    ],
+)
+async def test_single_server_endpoint_omits_prefix_for_optional_catalogs(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: bool,
+    scoped_server_endpoint: bool,
+    expected_prefix: str,
+) -> None:
+    from mcp.types import (
+        ListPromptsRequest,
+        ListPromptsResult,
+        ListResourcesRequest,
+        ListResourcesResult,
+        ListResourceTemplatesRequest,
+        ListResourceTemplatesResult,
+        Prompt,
+        Resource,
+        ResourceTemplate,
+    )
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", opt_in)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+    manager: Final = MCPServerManager()
+
+    class _FakeClient:
+        async def list_page(self, request: object) -> object:
+            if isinstance(request, ListPromptsRequest):
+                return ListPromptsResult(prompts=[Prompt(name="summarize")])
+            if isinstance(request, ListResourcesRequest):
+                return ListResourcesResult(resources=[Resource(uri="docs://readme", name="readme")])
+            if isinstance(request, ListResourceTemplatesRequest):
+                return ListResourceTemplatesResult(
+                    resourceTemplates=[ResourceTemplate(uriTemplate="docs://{slug}", name="doc_page")]
+                )
+            raise AssertionError(f"unexpected request: {request!r}")
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    prompts_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListPromptsRequest(), server, [server], None
+    )
+    resources_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListResourcesRequest(), server, [server], None
+    )
+    templates_page: Final = await catalog.fetch_optional_catalog_page(
+        context, ListResourceTemplatesRequest(), server, [server], None
+    )
+
+    assert isinstance(prompts_page, ListPromptsResult)
+    assert isinstance(resources_page, ListResourcesResult)
+    assert isinstance(templates_page, ListResourceTemplatesResult)
+    assert [p.name for p in prompts_page.prompts] == [f"{expected_prefix}summarize"]
+    assert [r.name for r in resources_page.resources] == [f"{expected_prefix}readme"]
+    assert [t.name for t in templates_page.resource_templates] == [f"{expected_prefix}doc_page"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opt_in", "scoped_server_endpoint", "mcp_servers", "expected_tool_name"),
+    [
+        pytest.param(False, True, ["zapier"], "zapier-send_email", id="default-off-single-server-prefixed"),
+        pytest.param(True, True, ["zapier"], "send_email", id="single-server-path-unprefixed"),
+        pytest.param(True, False, ["zapier"], "zapier-send_email", id="x-mcp-servers-header-prefixed"),
+        pytest.param(True, True, ["eng_group"], "zapier-send_email", id="access-group-path-prefixed"),
+    ],
+)
+async def test_get_filtered_server_tools_prefix_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: bool,
+    scoped_server_endpoint: bool,
+    mcp_servers: list[str],
+    expected_tool_name: str,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", opt_in)
+
+    server: Final = MCPServer(
+        server_id="srv-zapier",
+        name="zapier_srv",
+        alias="zapier",
+        transport=MCPTransport.http,
+        url="https://zapier.example.com/mcp",
+        allow_all_keys=True,
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=mcp_servers,
+        scoped_server_endpoint=scoped_server_endpoint,
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakeToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, _params: PaginatedRequestParams) -> ListToolsResult:
+            return ListToolsResult(tools=[Tool(name="send_email", inputSchema={})])
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    assert [tool.name for tool in page_result.tools] == [expected_tool_name]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_preserves_native_prefix_like_tool_identities_during_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allowed_tools=["read", "docs-search"],
+        tool_name_to_display_name={"docs-search": "Docs Search"},
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        user_id="alice",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm-docs",
+            mcp_tool_permissions={"srv-docs": ["read", "docs-search"]},
+        ),
+    )
+    context: Final = prepare_context(
+        caller,
+        mcp_servers=["docs"],
+        scoped_server_endpoint=True,
+    )
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakeToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, _params: PaginatedRequestParams) -> ListToolsResult:
+            return ListToolsResult(
+                tools=[
+                    Tool(name="read", inputSchema={}),
+                    Tool(name="docs-read", inputSchema={}),
+                    Tool(name="docs-search", inputSchema={}),
+                ]
+            )
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    # docs-read is NOT granted (key only has read and docs-search) and must NOT be stripped to read;
+    # docs-search IS allowed and keeps its display-name override without being stripped to search.
+    assert [tool.name for tool in page_result.tools] == ["read", "Docs Search"]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_keeps_prefixed_name_when_bare_name_collides_with_display_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+        tool_name_to_display_name={"search": "read"},
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(caller, mcp_servers=["docs"], scoped_server_endpoint=True)
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakeToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, _params: PaginatedRequestParams) -> ListToolsResult:
+            return ListToolsResult(
+                tools=[
+                    Tool(name="search", inputSchema={}),
+                    Tool(name="read", inputSchema={}),
+                    Tool(name="docs-read", inputSchema={}),
+                ]
+            )
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    assert [tool.name for tool in page_result.tools] == ["read", "docs-read", "docs-docs-read"]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_does_not_truncate_tool_when_server_id_extends_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="docs-v2",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+    )
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="alice")
+    context: Final = prepare_context(caller, mcp_servers=["docs"], scoped_server_endpoint=True)
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakeToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, _params: PaginatedRequestParams) -> ListToolsResult:
+            return ListToolsResult(tools=[Tool(name="v2-search", inputSchema={})])
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    assert [tool.name for tool in page_result.tools] == ["v2-search"]
+
+
+@pytest.mark.asyncio
+async def test_single_server_endpoint_keeps_prefix_for_virtual_tool_name_when_tool_search_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_remove_single_server_prefix", True)
+
+    server: Final = MCPServer(
+        server_id="srv-docs",
+        name="docs",
+        alias="docs",
+        transport=MCPTransport.http,
+        url="https://docs.example.com/mcp",
+        allow_all_keys=True,
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        user_id="alice",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="perm-1",
+            mcp_tool_search_enabled=True,
+        ),
+    )
+    context: Final = prepare_context(caller, mcp_servers=["docs"], scoped_server_endpoint=True)
+    manager: Final = MCPServerManager()
+    manager.registry[server.server_id] = server
+
+    class _FakeToolsClient:
+        server_instructions: str | None = None
+
+        async def list_tools_page(self, _params: PaginatedRequestParams) -> ListToolsResult:
+            return ListToolsResult(
+                tools=[
+                    Tool(name="mcp_tool_search", inputSchema={}),
+                    Tool(name="docs-mcp_tool_search", inputSchema={}),
+                    Tool(name="read", inputSchema={}),
+                ]
+            )
+
+    monkeypatch.setattr(manager, "create_mcp_client", AsyncMock(return_value=_FakeToolsClient()))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.global_mcp_server_manager", manager)
+
+    page_result, _ = await catalog.get_filtered_server_tools(
+        server,
+        context=context,
+        allowed_mcp_servers=[server],
+        prefetched_oauth_creds={},
+        params=PaginatedRequestParams(),
+    )
+
+    assert [tool.name for tool in page_result.tools] == [
+        "docs-mcp_tool_search",
+        "docs-docs-mcp_tool_search",
+        "read",
+    ]
