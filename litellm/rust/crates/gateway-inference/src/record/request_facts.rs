@@ -41,6 +41,10 @@ pub struct RequestFacts {
     /// The `used_client_oauth_token` the proxy stamps from the headers, before
     /// `resolve_used_client_oauth_token` reads it against the served provider.
     pub client_sent_oauth_token: bool,
+    /// Whether the request's own headers ask for its logs without prompts and answers, as
+    /// `should_redact_message_logging` reads them before the proxy's setting: the disable header
+    /// wins over the enable one, and `None` leaves it to the setting.
+    pub message_redaction: Option<bool>,
 }
 
 impl RequestFacts {
@@ -60,7 +64,29 @@ impl RequestFacts {
             user_agent_tags: litellm_standard_logging::user_agent_tags(&headers),
             requester_custom_headers: litellm_standard_logging::requester_custom_headers(&headers),
             client_sent_oauth_token: litellm_standard_logging::client_sent_oauth_token(&headers),
+            message_redaction: message_redaction(&headers),
         }
+    }
+}
+
+/// The header that keeps a request's prompt and answer in its logs, and the one that takes them
+/// out. The `x-` spelling of the second is an `x-litellm-` header, which `admit` sends to Python.
+const DISABLE_MESSAGE_REDACTION: &str = "litellm-disable-message-redaction";
+const ENABLE_MESSAGE_REDACTION: &str = "litellm-enable-message-redaction";
+
+fn message_redaction(headers: &[(String, String)]) -> Option<bool> {
+    let is_set = |wanted: &str| {
+        headers
+            .iter()
+            .any(|(name, value)| name == wanted && !value.is_empty())
+    };
+    match (
+        is_set(DISABLE_MESSAGE_REDACTION),
+        is_set(ENABLE_MESSAGE_REDACTION),
+    ) {
+        (true, _) => Some(false),
+        (false, true) => Some(true),
+        (false, false) => None,
     }
 }
 
@@ -239,5 +265,24 @@ mod tests {
         );
         let debug = format!("{facts:?}");
         assert!(!debug.contains("credential-value") && debug.contains("[REDACTED]"));
+    }
+
+    #[rstest]
+    #[case::neither(&[], None)]
+    #[case::enabled(&[("litellm-enable-message-redaction", "true")], Some(true))]
+    #[case::any_text_enables_it(&[("Litellm-Enable-Message-Redaction", "false")], Some(true))]
+    #[case::empty_text_does_not(&[("litellm-enable-message-redaction", "")], None)]
+    #[case::disabling_wins(
+        &[("litellm-enable-message-redaction", "true"), ("litellm-disable-message-redaction", "1")],
+        Some(false)
+    )]
+    fn a_request_header_decides_whether_its_messages_are_logged(
+        #[case] sent: &[(&str, &str)],
+        #[case] expected: Option<bool>,
+    ) {
+        assert_eq!(
+            RequestFacts::of(&request(None, sent), false).message_redaction,
+            expected
+        );
     }
 }
