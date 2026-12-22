@@ -117,6 +117,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     StreamedSafeguardResults,
     native_route_classifies,
+    proxy_serves_safeguards,
     with_safeguard_results,
 )
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
@@ -184,6 +185,7 @@ class MessagesSettings:
     detached_drain_timeout: float | None = None
     detached_drain_limit: int | None = None
     connect_retry: bool = False
+    proxy_serves_safeguards: bool = False
     pricing: PricingIdentity | None = None
 
 
@@ -1567,6 +1569,7 @@ def settings(
         detached_drain_timeout=ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS if asynchronous else None,
         detached_drain_limit=ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS if asynchronous else None,
         connect_retry=asynchronous,
+        proxy_serves_safeguards=proxy_serves_safeguards(kwargs.get("safeguards")),
     )
     if request is None:
         return asdict(configured)
@@ -2510,7 +2513,19 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
     return model, provider
 
 
+def _host_leaves_safeguards_to_the_proxy(request: Mapping[str, object]) -> bool:
+    """Whether the call's config forwards every beta yet says its host answers no safeguards."""
+    if not proxy_serves_safeguards(request["safeguards"]):
+        return False
+    _, config = _messages_config(request)
+    return config is not None and not config.should_filter_anthropic_beta_headers() and not config.supports_safeguards()
+
+
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request:
+        return None
+    if not native_route_classifies(
+        str(request["model"]), request["safeguards"]
+    ) and not _host_leaves_safeguards_to_the_proxy(request):
         return None
     return MessagesSafeguards(request)

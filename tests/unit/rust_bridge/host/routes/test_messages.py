@@ -2152,6 +2152,18 @@ _AVAILABLE: Final = ({"type": "dangerous_tool_use", "status": {"type": "availabl
             id="claude",
         ),
         pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            _CLASSIFIER_SETTINGS,
+            True,
+            id="claude-on-a-host-without-safeguards",
+        ),
+        pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            {},
+            False,
+            id="unconfigured-host-without-safeguards",
+        ),
+        pytest.param(
             {"model": "anthropic/parity-tool-model", "safeguards": _DANGEROUS_TOOL_USE}, {}, False, id="unconfigured"
         ),
         pytest.param({"model": "anthropic/parity-tool-model"}, _CLASSIFIER_SETTINGS, False, id="not-requested"),

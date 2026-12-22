@@ -11,6 +11,7 @@ use litellm_host_python::{
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
     UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
+    reads_module_api_key,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -800,6 +801,15 @@ impl MessagesPythonHost {
             Some(AZURE_AI_PROVIDER) => Some(azure_module_settings(|name| module_global(py, name))?),
             _ => None,
         };
+        let module_api_key = match custom_llm_provider.as_deref() {
+            Some(provider) if reads_module_api_key(provider, &model) => {
+                module_global(py, "api_key")?
+                    .and_then(|key| key.extract::<String>().ok())
+                    .filter(|key| !key.is_empty())
+                    .map(SecretValue::new)
+            }
+            _ => azure.as_ref().and_then(|azure| azure.api_key.clone()),
+        };
         let bedrock = custom_llm_provider.as_deref() == Some(BEDROCK_PROVIDER) || mantle.is_some();
         let base_model: Option<String> =
             argument("base_model")?.and_then(|value| value.extract().ok());
@@ -852,7 +862,7 @@ impl MessagesPythonHost {
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
-                module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
+                module_api_key,
                 global_drop_params: global_drop_params(py)?,
                 base_model,
                 ..settings.settings

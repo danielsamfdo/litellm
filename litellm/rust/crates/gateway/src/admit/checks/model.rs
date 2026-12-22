@@ -20,12 +20,22 @@ use super::{
 /// The providers the Python proxy itself serves `/v1/messages` through the Rust route for, as
 /// `RULES` in `litellm/rust_bridge/catalog.py` lists them. Python answers any other provider
 /// through an adapter the gateway has not been compared with.
-const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
+const MESSAGES_PROVIDERS: [LlmProviders; 15] = [
     LlmProviders::Anthropic,
     LlmProviders::AzureAi,
     LlmProviders::Bedrock,
     LlmProviders::BedrockMantle,
     LlmProviders::VertexAi,
+    LlmProviders::Aiand,
+    LlmProviders::Coralbricks,
+    LlmProviders::Cortecs,
+    LlmProviders::HostingerRouter,
+    LlmProviders::Inferenceapis,
+    LlmProviders::Meta,
+    LlmProviders::Openinfer,
+    LlmProviders::PerplexityOrchestrator,
+    LlmProviders::Prism,
+    LlmProviders::Sail,
 ];
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
@@ -626,6 +636,7 @@ mod tests {
         Some("model_list.litellm_params.model of provider sagemaker")
     )]
     #[case::on_the_list(Ok(LlmProviders::AzureAi), None)]
+    #[case::a_registry_host(Ok(LlmProviders::Aiand), None)]
     fn a_provider_the_rust_route_was_not_compared_on_names_its_group(
         #[case] provider: Result<LlmProviders, String>,
         #[case] over: Option<&str>,
