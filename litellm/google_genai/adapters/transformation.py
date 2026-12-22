@@ -891,6 +891,9 @@ class GoogleGenAIAdapter:
             parts = [{"text": message_content}] if message_content else []
             finish_reason = getattr(choice, "finish_reason", None)
 
+        if finish_reason:
+            parts = [*parts, *self._parts_of_calls_without_arguments(wrapper)]
+
         # Only create response chunk if we have parts or it's the final chunk
         if not parts and not finish_reason:
             return self._usage_only_streaming_chunk(response, wrapper)
@@ -1049,6 +1052,19 @@ class GoogleGenAIAdapter:
                 pass
 
         return parts
+
+    @staticmethod
+    def _parts_of_calls_without_arguments(wrapper: GoogleGenAIStreamWrapper) -> tuple[_GenAIPart, ...]:
+        names: Final = MappingProxyType(
+            {
+                index: call["name"]
+                for index, call in wrapper.accumulated_tool_calls.items()
+                if call["name"] and not call["arguments"].strip()
+            }
+        )
+        for index in names:
+            del wrapper.accumulated_tool_calls[index]
+        return tuple({"functionCall": {"name": name, "args": {}}} for name in names.values())
 
     def _map_finish_reason(self, finish_reason: str | None) -> str:
         """Map OpenAI finish reasons to Google GenAI finish reasons"""
