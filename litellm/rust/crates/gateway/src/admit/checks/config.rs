@@ -528,7 +528,7 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
 /// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
 /// unless it is [`unkept`], the retry counts and fallback lists as `boot::router_config` layers
-/// them under `router_settings`, and `use_chat_completions_url_for_anthropic_messages` is
+/// them under `router_settings`, `modify_params` unless a response cache keys the answer, and `use_chat_completions_url_for_anthropic_messages` is
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
@@ -598,7 +598,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [modify_params, enable_anthropic_prompt_caching],
+        on: [enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
@@ -615,6 +615,12 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             },
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            modify_params => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(|flag| {
+                    flag.is_on_only_by_lax_bool()
+                        || flag.is_on() && response_cache_is_set(&config.litellm_settings)
+                })
             },
             turn_off_message_logging => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
@@ -634,6 +640,12 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// Whether a response cache may be on. Python keys a cached answer by the `max_tokens` the client
+/// sent, before `modify_params` lowers it, and the Rust app by the one it sends.
+fn response_cache_is_set(settings: &LiteLlmSettings) -> bool {
+    settings.cache == Some(true) || settings.cache_params.is_some()
 }
 
 /// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
@@ -956,6 +968,10 @@ mod tests {
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
+        "litellm_settings.modify_params"
+    )]
+    #[case::modify_params_beside_a_response_cache(
+        "litellm_settings:\n  modify_params: true\n  cache_params: {type: redis, host: localhost, port: 6379}\n",
         "litellm_settings.modify_params"
     )]
     #[case::a_key_the_config_types_do_not_name(
