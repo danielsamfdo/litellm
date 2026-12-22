@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_yaml_ng::Mapping;
 use veil::Redact;
 
-use crate::{Error, Object, Value};
+use crate::{Config, Error, Object, UnfilledCredential, Value};
 
 mod upstream;
 
@@ -101,7 +101,7 @@ pub struct MissingCredential {
 
 /// A model naming a credential whose `oidc/` api_key is bound to other origins than the model
 /// calls. Python refuses each such call, so the api_key is left out and the model must not be
-/// served natively: admit sends every model naming a credential to Python.
+/// served natively: admit sends a model with an [`UnfilledCredential`] to Python.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithheldSecret {
     pub model_name: String,
@@ -115,6 +115,34 @@ pub struct Merged {
     pub document: Value,
     pub missing_credentials: Box<[MissingCredential]>,
     pub withheld_secrets: Box<[WithheldSecret]>,
+}
+
+impl Merged {
+    /// The document as the typed config, which names each model left without its credential.
+    pub fn into_config(self) -> Result<Config, Error> {
+        let missing = self.missing_credentials.into_iter().map(
+            |MissingCredential {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        let withheld = self.withheld_secrets.into_iter().map(
+            |WithheldSecret {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        Ok(Config {
+            unfilled_credentials: missing.chain(withheld).collect(),
+            ..Config::from_value(self.document)?
+        })
+    }
 }
 
 #[derive(Deserialize)]
