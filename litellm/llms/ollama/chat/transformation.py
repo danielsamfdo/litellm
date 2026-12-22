@@ -600,6 +600,8 @@ def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
 class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
     started_reasoning_content: bool = False
     finished_reasoning_content: bool = False
+    inside_think_tag: bool = False
+    seen_answer_content: bool = False
     seen_tool_calls: bool = False
     _next_tool_call_index: int = 0
 
@@ -665,23 +667,23 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                 reasoning_content = chunk["message"].get("thinking")
                 self.started_reasoning_content = True
             if chunk["message"].get("content"):
-                if self.started_reasoning_content and not self.finished_reasoning_content:
-                    self.finished_reasoning_content = True
-
                 message_content = chunk["message"].get("content")
-                if "<think>" in message_content:
-                    message_content = message_content.replace("<think>", "")
-
+                if not self.seen_answer_content and message_content.lstrip().startswith("<think>"):
+                    message_content = message_content.replace("<think>", "", 1)
                     self.started_reasoning_content = True
+                    self.inside_think_tag = True
 
-                if "</think>" in message_content and self.started_reasoning_content:
-                    message_content = message_content.replace("</think>", "")
-                    self.finished_reasoning_content = True
-
-                if self.started_reasoning_content and not self.finished_reasoning_content:
-                    reasoning_content = message_content
+                if self.inside_think_tag:
+                    thought, closing_tag, answer = message_content.partition("</think>")
+                    reasoning_content = thought or None
+                    content = answer or None
+                    self.inside_think_tag = not closing_tag
+                    self.finished_reasoning_content = bool(closing_tag)
                 else:
                     content = message_content
+                    self.finished_reasoning_content = self.started_reasoning_content
+
+                self.seen_answer_content = self.seen_answer_content or bool(content and content.strip())
 
             delta: Final = Delta(
                 content=content,
