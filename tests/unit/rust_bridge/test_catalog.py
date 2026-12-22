@@ -258,6 +258,31 @@ def test_registry_hosts_are_served_by_rust_only_where_they_list_messages(model: 
     assert catalog.decision(context) is expected
 
 
+@pytest.mark.parametrize(
+    ("model", "api_base", "expected"),
+    (
+        ("dashscope/qwen-flash", "https://dashscope-intl.aliyuncs.com", Decision.RUST_REQUIRED),
+        ("dashscope/qwen-flash", "https://proxy.test/apps/anthropic", Decision.RUST_REQUIRED),
+        ("dashscope/qwen-flash", "https://dashscope.aliyuncs.com/compatible-mode/v1", Decision.PYTHON),
+        ("dashscope/qwen-flash", None, Decision.PYTHON),
+        ("opencode_go/minimax-m3", None, Decision.RUST_REQUIRED),
+        ("opencode_go/unlisted-model", None, Decision.PYTHON),
+    ),
+)
+def test_dashscope_and_opencode_go_are_served_by_rust_only_on_their_messages_api(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str | None, expected: Decision
+) -> None:
+    from litellm.messages.dispatch import messages_target
+
+    monkeypatch.delenv("DASHSCOPE_API_BASE", raising=False)
+    provider: Final = model.partition("/")[0]
+    context: Final = RouteContext(
+        Route.MESSAGES, provider=provider, model=model, target=messages_target(model, None, None, api_base)
+    )
+
+    assert catalog.decision(context) is expected
+
+
 def test_vertex_ai_messages_passthrough_stays_on_python() -> None:
     context: Final = RouteContext(Route.MESSAGES, provider="vertex_ai", target=Target.MESSAGES_PASSTHROUGH)
 

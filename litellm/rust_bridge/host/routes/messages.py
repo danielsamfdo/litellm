@@ -141,6 +141,7 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
+from litellm.llms.opencode.common_utils import OPENCODE_SESSION_HEADER
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
@@ -1675,6 +1676,9 @@ def _stream_cost_model(request: Mapping[str, object]) -> str | None:
     return _requested_model(request)
 
 
+_OPENCODE_GO: Final = "opencode_go"
+
+
 def _affinity_extra_headers(
     request: Mapping[str, object], model: str, explicit_provider: str | None
 ) -> Mapping[str, object] | None:
@@ -1682,10 +1686,13 @@ def _affinity_extra_headers(
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
     configured: Final = request.get("provider_affinity_header") is not None
-    if not configured and anthropic_header is None and other_header is None:
+    opencode: Final = explicit_provider == _OPENCODE_GO or model.startswith(f"{_OPENCODE_GO}/")
+    if not configured and not opencode and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
-    default_header: Final = anthropic_header if provider == "anthropic" else other_header
+    default_header: Final = (
+        OPENCODE_SESSION_HEADER if opencode else anthropic_header if provider == "anthropic" else other_header
+    )
     if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))

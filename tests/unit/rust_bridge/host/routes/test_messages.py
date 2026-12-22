@@ -1177,6 +1177,10 @@ def test_settings_resolve_a_latest_alias_keeping_the_provider_prefix(
         ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "extra_headers": {"x-opencode-session": "mine"}}, None),
         ({"api_base": "https://other.example/v1", "session_id": "s-1"}, None),
+        (
+            {"model": "opencode_go/minimax-m3", "api_base": "https://other.example/v1", "session_id": "s-1"},
+            {"x-opencode-session": "s-1"},
+        ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "mock_response": "hi"}, None),
         ({"provider_affinity_header": "x-session-affinity", "session_id": "s-1"}, {"x-session-affinity": "s-1"}),
         (
