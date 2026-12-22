@@ -1,5 +1,5 @@
-# Python sends the model a name such as `claude-haiku-latest` stands for in the cost map, and the
-# Rust app would send the name as written, so a group with such a deployment goes to Python.
+# A deployment named by an alias of the cost map, such as `claude-haiku-latest`, is sent the model
+# the alias stands for.
 config:
   model_list:
     - model_name: claude
@@ -27,13 +27,9 @@ requests:
   - name: a model named by an alias
     headers: {authorization: Bearer gateway-key}
     body: {model: claude-latest, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: model_list.litellm_params.model alias claude-haiku-latest
+    expect: rust
 
   - name: a model named by an alias the cost map holds under its provider
     headers: {authorization: Bearer gateway-key}
     body: {model: azure-claude-latest, max_tokens: 16, messages: []}
-    expect: python
-    reason: model
-    over: model_list.litellm_params.model alias azure_ai/claude-haiku-latest
+    expect: rust

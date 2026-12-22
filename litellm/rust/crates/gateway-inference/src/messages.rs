@@ -34,6 +34,7 @@ use crate::{
     CallType, Checked, Error, Gateway, JsonObject,
     call_controls::{self, CallControls},
     error::ErrorFormat,
+    latest_alias,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,
@@ -189,8 +190,8 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     }
 
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
-        let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
+        let deployment = &*latest_alias::resolved(&attempt.deployment, cost_map.catalog());
         let mut shaping = shaping(
             deployment,
             cost_map.catalog(),
